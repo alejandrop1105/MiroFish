@@ -300,3 +300,69 @@ def test_start_releases_idle_environment_before_spawning(runner_env, monkeypatch
         if stdout:
             stdout.close()
         _clear(simulation_id)
+
+
+def test_release_waits_for_monitor_after_process_exited(runner_env):
+    simulation_id = "sim-dead-process-live-monitor"
+    SimulationRunner._run_states[simulation_id] = SimulationRunState(
+        simulation_id=simulation_id, runner_status=RunnerStatus.COMPLETED
+    )
+    process = WaitingProcess()
+    process.exit()
+    joined = []
+
+    class Monitor:
+        alive = True
+
+        def is_alive(self):
+            return self.alive
+
+        def join(self, timeout):
+            joined.append(timeout)
+            self.alive = False
+
+    SimulationRunner._processes[simulation_id] = process
+    SimulationRunner._monitor_threads[simulation_id] = Monitor()
+
+    try:
+        assert SimulationRunner.release_idle_environment(simulation_id) is True
+        assert joined == [30.0]
+    finally:
+        _clear(simulation_id)
+
+
+def test_stale_monitor_never_finalizes_or_releases_a_newer_run(runner_env):
+    run_dir, synced, drained = runner_env
+    simulation_id = "sim-stale-monitor"
+    _write_end_events(run_dir, simulation_id)
+    old_process = WaitingProcess(exit_code=-15)
+    old_process.exit()
+    new_process = WaitingProcess()
+    new_state = SimulationRunState(
+        simulation_id=simulation_id, runner_status=RunnerStatus.RUNNING
+    )
+    new_monitor = object()
+    SimulationRunner._run_states[simulation_id] = new_state
+    SimulationRunner._processes[simulation_id] = old_process
+    SimulationRunner._graph_memory_enabled[simulation_id] = True
+
+    original_poll = old_process.poll
+
+    def poll():
+        # The restart registers the new run right after the old process exits.
+        SimulationRunner._processes[simulation_id] = new_process
+        SimulationRunner._monitor_threads[simulation_id] = new_monitor
+        return original_poll()
+
+    old_process.poll = poll
+
+    try:
+        SimulationRunner._monitor_simulation(simulation_id)
+
+        assert new_state.runner_status == RunnerStatus.RUNNING
+        assert SimulationRunner._processes[simulation_id] is new_process
+        assert SimulationRunner._monitor_threads[simulation_id] is new_monitor
+        assert SimulationRunner._graph_memory_enabled[simulation_id] is True
+        assert drained == [] and synced == []
+    finally:
+        _clear(simulation_id)

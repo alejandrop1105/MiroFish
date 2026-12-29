@@ -686,6 +686,9 @@ class SimulationRunner:
             # exit. Serialize terminal state and updater drain so only one path
             # owns the final result.
             with cls._finalization_lock(simulation_id):
+                # A newer run may already own this simulation ID (restart after
+                # this process exited). Never finalize or release its resources.
+                owns_run = cls._processes.get(simulation_id) is process
                 latest_state = cls.get_run_state(simulation_id)
                 if latest_state is not None:
                     state = latest_state
@@ -693,7 +696,7 @@ class SimulationRunner:
                 # COMPLETED may already be published while the process waited
                 # for commands; its later exit (close_env, stop, SIGTERM) must
                 # not rewrite that result.
-                if state.runner_status not in {
+                if owns_run and state.runner_status not in {
                     RunnerStatus.STOPPED,
                     RunnerStatus.FAILED,
                     RunnerStatus.COMPLETED,
@@ -725,27 +728,36 @@ class SimulationRunner:
                     cls._publish_terminal_state(
                         simulation_id, state, desired_status, error_message
                     )
-                cls._manual_stop_requests.discard(simulation_id)
-            
-            # 清理进程资源
-            cls._processes.pop(simulation_id, None)
-            cls._action_queues.pop(simulation_id, None)
-            cls._monitor_threads.pop(simulation_id, None)
-            
-            # 关闭日志文件句柄
-            if simulation_id in cls._stdout_files:
-                try:
-                    cls._stdout_files[simulation_id].close()
-                except Exception:
-                    pass
-                cls._stdout_files.pop(simulation_id, None)
-            if simulation_id in cls._stderr_files and cls._stderr_files[simulation_id]:
-                try:
-                    cls._stderr_files[simulation_id].close()
-                except Exception:
-                    pass
-                cls._stderr_files.pop(simulation_id, None)
-    
+                if owns_run:
+                    cls._manual_stop_requests.discard(simulation_id)
+
+            if owns_run:
+                cls._release_run_resources(simulation_id)
+            else:
+                logger.warning(f"监控线程已过期，跳过清理: {simulation_id}")
+
+    @classmethod
+    def _release_run_resources(cls, simulation_id: str) -> None:
+        """Drop the registries and log handles of a finished run."""
+        # 清理进程资源
+        cls._processes.pop(simulation_id, None)
+        cls._action_queues.pop(simulation_id, None)
+        cls._monitor_threads.pop(simulation_id, None)
+
+        # 关闭日志文件句柄
+        if simulation_id in cls._stdout_files:
+            try:
+                cls._stdout_files[simulation_id].close()
+            except Exception:
+                pass
+            cls._stdout_files.pop(simulation_id, None)
+        if simulation_id in cls._stderr_files and cls._stderr_files[simulation_id]:
+            try:
+                cls._stderr_files[simulation_id].close()
+            except Exception:
+                pass
+            cls._stderr_files.pop(simulation_id, None)
+
     @classmethod
     def _publish_terminal_state(
         cls,
@@ -824,20 +836,26 @@ class SimulationRunner:
         """
         with cls._finalization_lock(simulation_id):
             state = cls.get_run_state(simulation_id)
-            process = cls._processes.get(simulation_id)
-            if (
-                state is None
-                or state.runner_status != RunnerStatus.COMPLETED
-                or process is None
-                or process.poll() is not None
-            ):
+            if state is None or state.runner_status != RunnerStatus.COMPLETED:
                 return False
-            logger.info(f"释放已完成模拟的空闲环境: {simulation_id}")
-            try:
-                cls._terminate_process(process, simulation_id)
-            except ProcessLookupError:
-                pass
+            process = cls._processes.get(simulation_id)
             monitor = cls._monitor_threads.get(simulation_id)
+            process_alive = process is not None and process.poll() is None
+            # The process may have exited on its own while its monitor has not
+            # cleaned up yet; that monitor must still finish before a new run.
+            monitor_alive = (
+                monitor is not None
+                and monitor is not threading.current_thread()
+                and monitor.is_alive()
+            )
+            if not process_alive and not monitor_alive:
+                return False
+            if process_alive:
+                logger.info(f"释放已完成模拟的空闲环境: {simulation_id}")
+                try:
+                    cls._terminate_process(process, simulation_id)
+                except ProcessLookupError:
+                    pass
 
         # The monitor's cleanup takes the finalization lock: join outside it so
         # a restart never races the old monitor's resource cleanup.
