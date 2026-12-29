@@ -828,15 +828,19 @@ class SimulationRunner:
     def release_idle_environment(
         cls, simulation_id: str, timeout: float = 30.0
     ) -> bool:
-        """Terminate the idle process of an already COMPLETED simulation.
+        """Terminate the idle process of a simulation that already finished.
 
-        The process only serves interview commands at that point, so stopping
-        it never changes the published result. Returns True when a process was
-        released.
+        After its rounds the process only serves interview commands, so
+        stopping it never changes the published result. A run can also finish
+        as FAILED while it waits (Zep drain failure); release it the same way.
+        Returns True when a process or its monitor was released.
         """
         with cls._finalization_lock(simulation_id):
             state = cls.get_run_state(simulation_id)
-            if state is None or state.runner_status != RunnerStatus.COMPLETED:
+            if state is None or state.runner_status not in {
+                RunnerStatus.COMPLETED,
+                RunnerStatus.FAILED,
+            }:
                 return False
             process = cls._processes.get(simulation_id)
             monitor = cls._monitor_threads.get(simulation_id)
@@ -1073,7 +1077,11 @@ class SimulationRunner:
     def stop_simulation(cls, simulation_id: str) -> SimulationRunState:
         """停止模拟"""
         if cls.release_idle_environment(simulation_id):
-            return cls.get_run_state(simulation_id)
+            released = cls.get_run_state(simulation_id)
+            # A FAILED run may still hold a pending Zep updater; let the
+            # existing retry path below drain it.
+            if released is None or released.runner_status == RunnerStatus.COMPLETED:
+                return released
 
         with cls._finalization_lock(simulation_id):
             state = cls.get_run_state(simulation_id)

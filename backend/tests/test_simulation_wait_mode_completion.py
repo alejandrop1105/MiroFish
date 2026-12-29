@@ -366,3 +366,42 @@ def test_stale_monitor_never_finalizes_or_releases_a_newer_run(runner_env):
         assert drained == [] and synced == []
     finally:
         _clear(simulation_id)
+
+
+def test_cleanup_logs_releases_failed_run_still_waiting(runner_env, monkeypatch):
+    simulation_id = "sim-failed-waiting-cleanup"
+    events = []
+    state, process = _idle_completed_simulation(simulation_id, monkeypatch, events)
+    state.runner_status = RunnerStatus.FAILED
+
+    try:
+        result = SimulationRunner.cleanup_simulation_logs(simulation_id)
+
+        assert result["success"] is True
+        assert events == [("terminate", simulation_id)]
+        assert process.poll() == 0
+    finally:
+        _clear(simulation_id)
+
+
+def test_stop_releases_failed_run_then_retries_pending_drain(runner_env, monkeypatch):
+    _run_dir, _synced, drained = runner_env
+    simulation_id = "sim-failed-waiting-stop"
+    events = []
+    state, process = _idle_completed_simulation(simulation_id, monkeypatch, events)
+    state.runner_status = RunnerStatus.FAILED
+    monkeypatch.setattr(
+        runner_module.ZepGraphMemoryManager,
+        "get_updater",
+        classmethod(lambda _cls, _sim_id: object()),
+    )
+    SimulationRunner._graph_memory_enabled[simulation_id] = True
+
+    try:
+        SimulationRunner.stop_simulation(simulation_id)
+
+        assert events == [("terminate", simulation_id)]
+        assert process.poll() == 0
+        assert drained == [simulation_id]
+    finally:
+        _clear(simulation_id)
